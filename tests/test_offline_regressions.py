@@ -367,6 +367,55 @@ def test_source_fallback_keeps_a_delayed_audio_stream_in_sync(media_tools, offli
     assert audible[0] / 48000 == pytest.approx(.45, abs=.02)
 
 
+def test_subtitle_file_replaces_transcription_and_skips_translation(
+    media_tools, offline_pipeline, tmp_path
+):
+    ffmpeg, ffprobe = media_tools
+    source = tmp_path / "subtitled.mp4"
+    make_media(ffmpeg, source, 4)
+    srt = tmp_path / "dialogue.pt.srt"
+    srt.write_text(
+        "1\n00:00:00,200 --> 00:00:01,800\nOlá, mundo.\n"
+        "\n"
+        "2\n00:00:02,100 --> 00:00:03,600\nTudo bem?\n",
+        encoding="utf-8",
+    )
+    turns = [DiarizationTurn(.1, 3.8, "a")]
+    output = tmp_path / "dub.mp4"
+    root, calls = offline_pipeline(
+        source,
+        (),
+        DiarizationResult(tuple(turns), tuple(turns)),
+        output=output,
+        arguments=("--subtitles", str(srt), "--subtitle-language", "pt"),
+    )
+    assert calls
+    assert_mp4(ffmpeg, ffprobe, output, 4)
+    report = json.loads(next((root / "temp").rglob("quality_report.json")).read_text())
+    assert report["performance"]["translation_skipped"] is True
+
+
+def test_low_memory_flag_uses_the_streaming_assembly_path(
+    media_tools, offline_pipeline, tmp_path
+):
+    ffmpeg, ffprobe = media_tools
+    source = tmp_path / "lowmem.mp4"
+    make_media(ffmpeg, source, 3)
+    turn = DiarizationTurn(.1, 2.1, "a")
+    output = tmp_path / "dub.mp4"
+    root, calls = offline_pipeline(
+        source,
+        [word(.2, 1.8)],
+        DiarizationResult((turn,), (turn,)),
+        output=output,
+        arguments=("--low-memory", "--bg-volume", "0.5"),
+    )
+    assert calls
+    assert_mp4(ffmpeg, ffprobe, output, 3)
+    report = json.loads(next((root / "temp").rglob("quality_report.json")).read_text())
+    assert report["performance"]["translation_skipped"] is False
+
+
 def test_all_unresolved_overlap_exports_original_audio_without_loading_tts(
     media_tools, offline_pipeline, monkeypatch, tmp_path,
 ):

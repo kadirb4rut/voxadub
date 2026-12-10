@@ -38,6 +38,7 @@ def _source_intervals(groups, fallback_indices, total_frames):
 def render_on_source_timeline(
     video, original_audio, background, groups, fallback_indices, duration, wav_dir,
     workspace, destination, *, ffmpeg, run, probe_duration, min_tempo, max_tempo,
+    bg_volume=0.35,
 ):
     """Mux dubbed speech and source windows without moving any picture or onset."""
     import soundfile as sf
@@ -73,7 +74,7 @@ def render_on_source_timeline(
     inputs = ["-i", video, "-i", speech, "-i", background]
     filters = [
         f"[1:a]{stereo},loudnorm=I=-20:TP=-2:LRA=11,aresample=48000,apad[dub]",
-        f"[2:a]{stereo},volume=0.35,apad[bg]",
+        f"[2:a]{stereo},volume={bg_volume},apad[bg]",
         "[dub][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix]",
     ]
     audio_output = "[mix]"
