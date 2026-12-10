@@ -165,12 +165,34 @@ def parse_args(argv=None):
     parser.add_argument("--latentsync-steps", type=int, default=20)
     parser.add_argument("--latentsync-guidance-scale", type=float, default=1.5)
     parser.add_argument("--latentsync-seed", type=int, default=1247)
+    parser.add_argument(
+        "--subtitles",
+        help="Subtitle file (.srt/.vtt) with dialogue text and timing (skips Whisper transcription)",
+    )
+    parser.add_argument(
+        "--subtitle-language",
+        help="Language code of the subtitle file (defaults to target language)",
+    )
+    parser.add_argument(
+        "--bg-volume",
+        type=float,
+        default=0.35,
+        help="Background music/effects volume in the final mix (default: 0.35)",
+    )
+    parser.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Memory-safe final assembly: single streaming FFmpeg pass instead of "
+             "in-memory reconstruction; use for videos with many segments",
+    )
     args = parser.parse_args(argv)
     try:
         validate_speaker_bounds(args.num_speakers, args.min_speakers, args.max_speakers)
         validate_device(args.translation_device)
         if args.duration_tolerance < 0 or args.max_refinement_passes < 0:
             raise ValueError("Duration tolerance and maximum refinement passes cannot be negative.")
+        if args.bg_volume < 0:
+            raise ValueError("Background volume cannot be negative.")
         TimingGroupConfig(
             max_gap_seconds=args.timing_max_gap,
             micro_segment_seconds=args.timing_micro_seconds,
@@ -261,6 +283,13 @@ def main():
     ):
         if value is not None:
             command.extend([option, str(value)])
+    if args.subtitles:
+        command += ["--subtitles", args.subtitles]
+    if args.subtitle_language:
+        command += ["--subtitle-language", args.subtitle_language]
+    command += ["--bg-volume", str(args.bg_volume)]
+    if args.low_memory:
+        command += ["--low-memory"]
     try:
         run(command)
     except subprocess.CalledProcessError as exc:

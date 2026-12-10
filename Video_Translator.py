@@ -46,6 +46,7 @@ from engine.qa import evaluate_tts
 from engine.reports import QualityReport
 from engine.media_validation import MediaValidationError, validate_dubbing_input
 from engine.prosody import extract_prosody, prosody_distance, style_instruction
+from subtitle_utils import load_subtitles
 
 BASE_DIR = Path(__file__).resolve().parent
 VOCAL_REMOVER_DIR = BASE_DIR / "vocal-remover"
@@ -380,6 +381,26 @@ def load_glossary(path):
     return payload
 
 
+class SubtitlePassThroughTranslator:
+    """Speaks subtitle cues verbatim when they are already in the target language.
+
+    No translation model is loaded and the text is never rewritten; only the
+    bounded FFmpeg tempo correction adapts the fixed cue text to its window.
+    """
+
+    def translate(self, source_text, *_args, **_kwargs):
+        return source_text
+
+    def rewrite_for_duration(self, _source_text, current_translation, *_args, **_kwargs):
+        return current_translation
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+
 def generate_dubbed_speech(
     groups: Sequence[TimingGroup],
     path_wav,
@@ -404,6 +425,7 @@ def generate_dubbed_speech(
     qa_retries=1,
     tts_evaluator=None,
     source_fallbacks: Optional[dict[int, str]] = None,
+    pre_translated: bool = False,
 ):
     reference_manager.prepare()
     references = {}
@@ -451,9 +473,16 @@ def generate_dubbed_speech(
     quality_results = []
     prosody_profiles = []
     evaluate_audio = tts_evaluator or evaluate_tts
-    translator_context = (
-        HyMT2Translator(translation_model, translation_device) if references else nullcontext()
-    )
+    if pre_translated:
+        # Subtitle cues are already in the target language: speak them
+        # verbatim. The fixed text cannot be rewritten to fit the window, so
+        # duration refinement passes are disabled and only tempo adapts.
+        max_refinement_passes = 0
+        translator_context = SubtitlePassThroughTranslator()
+    else:
+        translator_context = (
+            HyMT2Translator(translation_model, translation_device) if references else nullcontext()
+        )
     with translator_context as translator:
         for i, group in enumerate(tqdm(groups)):
             if group.index not in references:
@@ -758,6 +787,7 @@ def generate_dubbed_speech(
                 "pipeline": "Video_Translator.generate_dubbed_speech",
                 "qa_policy": "hard failures retry once; soft warnings retained",
                 "translation_model": translation_model,
+                "translation_skipped": bool(pre_translated),
                 "tts_model": "VoxCPM2",
                 "tts_backend": tts_backend_name,
                 "prosody_style": bool(use_prosody_style),
@@ -998,7 +1028,7 @@ def save_Final_Video(final, final_video_name, *, workspace=None): #  16
     return final_video_path, final__full_video_path
 
 
-def concatenate_Video_And_Background_Sound(final_video_path, instrumental_audio_path, final__full_video_path): #  18
+def concatenate_Video_And_Background_Sound(final_video_path, instrumental_audio_path, final__full_video_path, bg_volume=0.35): #  18
     # loudnorm outputs 192 kHz internally. On Colab FFmpeg 6.1, feeding that
     # directly to amix(duration=first) dropped ~2.9 s of real tail audio.
     # Resample before mixing, then use the video as the timeline authority.
@@ -1009,7 +1039,7 @@ def concatenate_Video_And_Background_Sound(final_video_path, instrumental_audio_
         "-filter_complex",
         "[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
         "loudnorm=I=-20:TP=-2:LRA=11,aresample=48000[dub];"
-        "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.35[bg];"
+        f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume={bg_volume}[bg];"
         "[dub][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,apad[a]",
         "-map", "0:v:0", "-map", "[a]",
         "-c:a", "aac", "-b:a", "192k", "-ar", VOXCPM_OUTPUT_SAMPLE_RATE,
@@ -1156,6 +1186,28 @@ def parse_args(argv=None):
         default=1.10,
         help="Upper bound of the ideal tempo band used for refinement (default: 1.10).",
     )
+    parser.add_argument(
+        "--subtitles",
+        help="Subtitle file (.srt/.vtt) with dialogue text and timing. Skips Whisper transcription. "
+             "If --subtitle-language matches the target language, cues are spoken directly without translation.",
+    )
+    parser.add_argument(
+        "--subtitle-language",
+        help="Language code of the subtitle file (defaults to the target language)",
+    )
+    parser.add_argument(
+        "--bg-volume",
+        type=float,
+        default=0.35,
+        help="Background music/effects volume relative to the original track in the final mix (default: 0.35)",
+    )
+    parser.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Memory-safe final assembly: rebuild the video in one streaming FFmpeg pass "
+             "(H.264 output, constant memory usage) instead of reconstructing every segment "
+             "in memory. Use for videos with many subtitle segments.",
+    )
     parser.add_argument("--list-languages", action="store_true", help="Print supported language codes")
     args = parser.parse_args(argv)
     try:
@@ -1165,6 +1217,8 @@ def parse_args(argv=None):
             raise ValueError("duration-tolerance cannot be negative.")
         if args.max_refinement_passes < 0:
             raise ValueError("max-refinement-passes cannot be negative.")
+        if args.bg_volume < 0:
+            raise ValueError("bg-volume cannot be negative.")
         if (
             args.min_tempo <= 0
             or args.max_tempo < args.min_tempo
@@ -1207,9 +1261,17 @@ class ExistingSegmentReferenceManager:
 
 
 def main():
-    
+    # Windows consoles default to cp1252 and raise UnicodeEncodeError on
+    # non-ASCII dialogue text; prefer UTF-8 output wherever possible.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.encoding and stream.encoding.lower() not in ("utf-8", "utf8"):
+                stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
+
     # 1 ---------------------------------------
-    
+
     args = parse_args()
     if args.list_languages:
         print("VoxCPM2 target languages:")
@@ -1250,6 +1312,32 @@ def main():
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
+    subtitle_cues = None
+    pre_translated = False
+    if args.subtitles:
+        try:
+            subtitle_cues = load_subtitles(args.subtitles)
+            subtitle_language = (
+                normalize_language(args.subtitle_language)
+                if args.subtitle_language else target_language
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise SystemExit(str(exc)) from None
+        if not subtitle_cues:
+            raise SystemExit(f"No usable subtitle cues found in: {args.subtitles}")
+        pre_translated = subtitle_language == target_language
+        print(
+            f"Using subtitle file ({subtitle_language}): {len(subtitle_cues)} cues - "
+            "Whisper transcription skipped",
+            flush=True,
+        )
+        if pre_translated:
+            print(
+                "Subtitle language matches the target language: "
+                "cues are spoken directly and translation is skipped.",
+                flush=True,
+            )
+
     modal_synthesizer = None
     modal_previous_sigterm = None
     if args.tts_backend == "modal":
@@ -1285,23 +1373,25 @@ def main():
     vocal_audio_path = vocals / f"{Path(audio_path).stem}_Vocals.wav"
     instrumental_audio_path = vocals / f"{Path(audio_path).stem}_Instruments.wav"
 
-    transcription_started = time.perf_counter()
-    try:
-        loaded_transcript = transcript_Text(vocal_audio_path, source_language)
-    except TranscriptionAlignmentError as exc:
-        raise SystemExit(str(exc)) from None
-    _emit_stability_metric("transcription_alignment", transcription_started)
-
     # 3 -----------------------------------------
-    
-    
+
     # 4 -----------------------------------------
     character_set = ['.', '!', '?']
-    start, end = create_TimeStamps(loaded_transcript, character_set)
-    
-    # 5 -----------------------------------------
-    
-    sentences = create_Sentences(loaded_transcript, character_set)
+    transcription_started = time.perf_counter()
+    if subtitle_cues is not None:
+        # Subtitle cues replace Whisper transcription and alignment entirely.
+        start = [cue[0] for cue in subtitle_cues]
+        end = [cue[1] for cue in subtitle_cues]
+        sentences = [cue[2] for cue in subtitle_cues]
+    else:
+        try:
+            loaded_transcript = transcript_Text(vocal_audio_path, source_language)
+        except TranscriptionAlignmentError as exc:
+            raise SystemExit(str(exc)) from None
+        # 5 -----------------------------------------
+        start, end = create_TimeStamps(loaded_transcript, character_set)
+        sentences = create_Sentences(loaded_transcript, character_set)
+    _emit_stability_metric("transcription_alignment", transcription_started)
     segments = from_legacy_lists(
         sentences, start, end, media_duration=input_media.duration
     )
@@ -1382,6 +1472,7 @@ def main():
             tts_synthesizer=modal_synthesizer,
             tts_backend_name="voxcpm2-modal" if modal_synthesizer is not None else "voxcpm2-native",
             source_fallbacks=source_fallbacks,
+            pre_translated=pre_translated,
         )
     except QuietVoiceReference as exc:
         raise SystemExit(str(exc)) from None
@@ -1401,12 +1492,13 @@ def main():
     videoclip = None
     try:
         with publish_mp4(output) as staged:
-            if source_fallbacks or video_path.suffix.lower() != ".mp4":
+            if source_fallbacks or video_path.suffix.lower() != ".mp4" or args.low_memory:
                 render_on_source_timeline(
                     video_path_concat, audio_path, instrumental_audio_path, timing_groups,
                     source_fallbacks, input_media.duration, path_wav, run_root, staged,
                     ffmpeg=ensure_ffmpeg(), run=run_command, probe_duration=media_duration,
                     min_tempo=args.min_tempo, max_tempo=args.max_tempo,
+                    bg_volume=args.bg_volume,
                 )
             else:
                 videoclip = VideoFileClip(video_path_concat)
@@ -1420,7 +1512,9 @@ def main():
                 final = concatenate_All_Clip_Parts(video_parts)
                 try:
                     pre_mix, _ = save_Final_Video(final, video_path.name, workspace=run_root)
-                    concatenate_Video_And_Background_Sound(pre_mix, instrumental_audio_path, staged)
+                    concatenate_Video_And_Background_Sound(
+                        pre_mix, instrumental_audio_path, staged, args.bg_volume
+                    )
                 finally:
                     final.close()
                     for part in video_parts:

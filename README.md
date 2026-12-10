@@ -151,8 +151,8 @@ The token is never stored in project configuration or printed. Once downloaded u
 Video
   → FFmpeg audio extraction
   → vocal/background separation
-  → Whisper transcription
-  → WhisperX alignment
+  → Whisper transcription (skipped with a --subtitles file)
+  → WhisperX alignment (skipped with a --subtitles file)
   → Community-1 speaker diarization
       ↳ exclusive turns assign one stable identity
       ↳ regular turns flag overlapping speech
@@ -162,6 +162,7 @@ Video
   → deterministic clean reference selection per speaker
   → local Hy-MT2 translation candidates with context/glossary/protected terms
       ↳ estimate target spoken length and use per-speaker rate calibration
+      ↳ skipped entirely when --subtitles cues are already in the target language
   → VoxCPM2 speaker-specific synthesis at 48 kHz
   → measure generated duration against original active speech
       ↳ ideal 0.90×–1.10×: keep the initial translation
@@ -238,6 +239,18 @@ python scripts/run_pipeline.py input.mp4 \
 Use `--num-speakers 2` instead of bounds when the exact count is known. Use `--no-diarization` for the legacy per-segment voice-reference behavior. Translation devices are `auto`, `cpu`, `mps`, `cuda`, and `cuda:N`. Add `--lip-sync` only after completing the separate LatentSync setup.
 
 Timing groups default to a 0.75-second merge gap, 0.85-second micro-segment preference, and 14-second maximum group. Tune these with `--timing-max-gap`, `--timing-micro-seconds`, and `--timing-max-group-seconds`. Refinement targets the original active speech duration, with an ideal `0.90`–`1.10` band (`--ideal-min-tempo`, `--ideal-max-tempo`) and a hard FFmpeg correction bound of `0.85`–`1.25` (`--min-tempo`, `--max-tempo`) unless explicitly changed.
+
+### Dubbing from a subtitle file
+
+`--subtitles` dubs from an existing `.srt` or `.vtt` file: cue text and timing become the dialogue source and Whisper/WhisperX transcription is skipped entirely. `--subtitle-language` names the file's language and defaults to the target language; when it matches `--target-language`, the cues are spoken directly and the Hy-MT2 translation stage is skipped, so no translation model is loaded. Diarization and speaker-reference selection still run on the original vocals, so voices stay speaker-aware.
+
+```bash
+python scripts/run_pipeline.py input.mp4 \
+  --source-language ja --target-language en \
+  --subtitles dialogue.en.srt --low-memory
+```
+
+Two final-mix controls apply to every run: `--bg-volume` (default `0.35`) scales the background track, and `--low-memory` rebuilds the final video in a single streaming FFmpeg pass (H.264 output, constant memory usage) instead of reconstructing every subtitle segment in memory. Use `--low-memory` for videos with many segments, where the default in-memory reconstruction can exhaust RAM.
 
 ## GUI
 
@@ -332,6 +345,7 @@ Video_Translator.py                 media-pipeline orchestration
 dubbing/                            typed segments, timing groups, speech budgets, references, duration control
 diarization/                        Community-1 reconciliation and worker client
 translation/                        Hy-MT2 registry, prompts, client, worker
+subtitle_utils.py                   dependency-free .srt/.vtt subtitle cue parsing
 scripts/manage_hymt2_models.py      explicit model list/download/remove
 scripts/setup_hymt2.py              isolated translation runtime setup
 scripts/setup_diarization.py        isolated Community-1 setup/download
